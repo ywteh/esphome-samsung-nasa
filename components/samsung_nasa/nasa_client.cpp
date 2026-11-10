@@ -1,6 +1,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include "nasa_client.h"
+#include <algorithm>
 
 namespace esphome {
 namespace samsung_nasa {
@@ -16,6 +17,7 @@ bool defaultReceiveCallback(std::string source_address, MessageSet &message) { r
 log_lines_t log_lines_func = [](const char *tag, const char *line) { ESP_LOGW(tag, line); };
 
 void NASA_Client::setup() {
+  diag_session = random_uint32();
   if (debug_log_messages) {
     ESP_LOGW(TAG, "NASA Client Setup");
   }
@@ -24,10 +26,17 @@ void NASA_Client::setup() {
   }
   this->dispatcher_.setup();
   this->dispatcher_.register_receive_callback(
-      [this](std::vector<uint16_t> messages) { this->publish_from_queue(messages); });
+      [this](std::vector<ReadRequest> requests) { this->publish_from_queue(requests); });
 }
 
 void NASA_Client::update() {
+  // one statistics line per minute while any debug option is enabled (counters since boot)
+  static uint32_t last_stats = 0;
+  if ((debug_log_messages || debug_log_undefined_messages || debug_log_raw_bytes) && millis() - last_stats > 60000) {
+    last_stats = millis();
+    ESP_LOGW(TAG, "STATS s=%08X n=%u ok=%u size=%u end=%u crc=%u uart=%u", (unsigned) diag_session, (unsigned) diag_rx_seq,
+             (unsigned) diag_ok, (unsigned) diag_err_size, (unsigned) diag_err_end, (unsigned) diag_err_crc, (unsigned) diag_err_uart);
+  }
   // Waiting for first update before beginning processing data
   if (this->data_processing_init) {
     ESP_LOGCONFIG(TAG, "Data processing starting");
@@ -39,10 +48,11 @@ void NASA_Client::loop() {
   this->dispatcher_.update();
   if (data_processing_init)
     return;
-  if (!read_data())
-    return;
-  if (write_data())
-    return;
+  // Modernized Loop Execution Path (ESPHome 2026.5+)
+  // Run both routines unconditionally every cycle. This prevents read loops 
+  // from starving write execution or stalling the PollingComponent timer.
+  this->read_data();
+  this->write_data();
 }
 
 uint16_t NASA_Client::skip_data(int from) {
@@ -59,29 +69,48 @@ void NASA_Client::ack_data(uint8_t id) {
 }
 
 bool NASA_Client::read_data() {
-  // read as long as there is anything to read
-  while (this->available()) {
+  // Process a maximum number of bytes per tick to prevent WDT resets
+  // if there is a massive backlog of data on the RS485 bus.
+  const int MAX_BYTES_PER_LOOP = 256; 
+  int bytes_read = 0;
+
+  // read as long as there is anything to read, up to the limit
+  while (this->available() && bytes_read < MAX_BYTES_PER_LOOP) {
     uint8_t c;
     if (this->read_byte(&c)) {
       this->data_.push_back(c);
+    } else {
+      // If available() is true but read_byte fails (e.g., framing error),
+      // break immediately so we don't get stuck in an infinite loop.
+      diag_err_uart++;
+      ESP_LOGW(TAG, "Failed to read byte from UART; flushing to prevent loop.");
+      this->flush(); //  Clears the corrupted UART buffer
+      break;
     }
+    bytes_read++;
   }
+
   if (this->data_.empty())
     return true;
+
   const uint32_t now = millis();
   auto result = process_data();
+  
   if (result.type == DecodeResultType::Fill)
     return false;
+    
   if (result.type == DecodeResultType::Discard) {
     if (result.bytes == this->data_.size() && now - this->last_transmission_ < 1000)
       return false;
   }
-  if (result.bytes == this->data_.size())
+  
+  if (result.bytes == this->data_.size()) {
     this->data_.clear();
-  else {
+  } else {
     std::move(this->data_.begin() + result.bytes, this->data_.end(), this->data_.begin());
     this->data_.resize(this->data_.size() - result.bytes);
   }
+  
   this->last_transmission_ = now;
   return false;
 }
@@ -197,27 +226,60 @@ void NASA_Client::process_nasa_packet() {
 void NASA_Client::process_messageset(std::string source, std::string dest, MessageSet &message) {
   // Invoike the message received callback
   auto result = this->receiveFunc_(source, message);
-  if (debug_log_messages && result) {
-    ESP_LOGW(TAG, "Src:%s Dst:%s 0x%X = %ld", source.c_str(), dest.c_str(), message.messageNumber, message.value);
+  if (debug_log_messages && result && message.type == Structure) {
+    // structures have no numeric value; their bytes are in the RAW lines
+    ESP_LOGW(TAG, "Src:%s Dst:%s %s n=%u", source.c_str(), dest.c_str(), message.to_string().c_str(), (unsigned) diag_rx_seq);
+  } else if (debug_log_messages && result) {
+    ESP_LOGW(TAG, "Src:%s Dst:%s 0x%X = %ld n=%u", source.c_str(), dest.c_str(), message.messageNumber, message.value,
+             (unsigned) diag_rx_seq);
   } else if (debug_log_undefined_messages && !result) {
-    ESP_LOGW(TAG, "Undefined s:%s d:%s %s", source.c_str(), dest.c_str(), message.to_string().c_str());
+    ESP_LOGW(TAG, "Undefined s:%s d:%s %s n=%u", source.c_str(), dest.c_str(), message.to_string().c_str(), (unsigned) diag_rx_seq);
   }
 }
 
 // Dont directly publish - use  batched dispatcher
-void NASA_Client::publish_read(const std::vector<uint16_t> &messages) { this->dispatcher_.push(messages); }
+void NASA_Client::publish_read(const std::vector<uint16_t> &messages) {
+  for (const auto &message : messages)
+    this->dispatcher_.push(ReadRequest{"", message});
+}
 
-void NASA_Client::publish_from_queue(std::vector<uint16_t> &messages) {
-  Address destAddress = Address::get_broadcast_address();
-  Packet packet = Packet::create_partial(destAddress, DataType::Read);
-  for (const auto &message : messages) {
-    MessageSet request(message);
-    request.value = 0;
-    packet.messages.push_back(request);
+void NASA_Client::publish_read_to(const std::string &address, const std::vector<uint16_t> &messages) {
+  for (const auto &message : messages)
+    this->dispatcher_.push(ReadRequest{address, message});
+}
+
+// One read packet per destination, in the order the batch was queued
+void NASA_Client::publish_from_queue(std::vector<ReadRequest> &requests) {
+  std::vector<std::string> addresses;
+  for (const auto &request : requests) {
+    if (std::find(addresses.begin(), addresses.end(), request.address) == addresses.end())
+      addresses.push_back(request.address);
   }
-  if (packet.messages.size() == 0)
+  for (const auto &address : addresses) {
+    Address destAddress = address.empty() ? Address::get_broadcast_address() : Address::parse(address);
+    Packet packet = Packet::create_partial(destAddress, DataType::Read);
+    for (const auto &request : requests) {
+      if (request.address != address)
+        continue;
+      MessageSet message_set(request.message);
+      message_set.value = 0;
+      packet.messages.push_back(message_set);
+    }
+    packet.log_multiline(std::string("Read"), log_lines_func);
+    this->publish_data(packet.command.packetNumber, packet.encode());
+  }
+}
+
+void NASA_Client::publish_structure(const std::string &address, uint16_t message, DataType type,
+                                    const std::vector<uint8_t> &payload) {
+  if (payload.size() > sizeof(Buffer::data))
     return;
-  packet.log_multiline(std::string("Read"), log_lines_func);
+  Packet packet = Packet::create_partial(Address::parse(address), type);
+  MessageSet request(message);
+  request.structure.size = payload.size();
+  std::copy(payload.begin(), payload.end(), request.structure.data);
+  packet.messages.push_back(request);
+  packet.log_multiline(std::string("Structure"), log_lines_func);
   this->publish_data(packet.command.packetNumber, packet.encode());
 }
 
@@ -230,8 +292,21 @@ void NASA_Client::publish_request(const std::string &address, uint16_t message, 
     return;
   packet.log_multiline(std::string("Request"), log_lines_func);
   this->publish_data(packet.command.packetNumber, packet.encode());
-  // Issue a read to confirm command was successful
-  this->dispatcher_.push(message);
+  // Issue a read to confirm command was successful. With addressed_reads it is sent to the device
+  // that was written to: a unit with a changed address (e.g. 20.01.00) does not answer the broadcast read
+  if (this->addressed_reads_)
+    this->publish_read_to(address, {message});
+  else
+    this->publish_read({message});
+}
+
+void NASA_Client::publish_value(const std::string &address, uint16_t message, long value, DataType type) {
+  Packet packet = Packet::create_partial(Address::parse(address), type);
+  MessageSet message_set(message);
+  message_set.value = value;
+  packet.messages.push_back(message_set);
+  packet.log_multiline(std::string("Value"), log_lines_func);
+  this->publish_data(packet.command.packetNumber, packet.encode());
 }
 
 void NASA_Client::dump_config() {

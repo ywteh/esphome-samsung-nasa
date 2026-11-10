@@ -1,5 +1,9 @@
 # ESPHome / Home Assistant Samsung Heat Pump Integration
 
+> ⚠️ **Safety Notice**
+> 
+> Use at your own risk. Write actions (`request_write`, `request_write_as`, `send_structure` with data type write, writable numbers/selects/switches) change settings on the heat pump. Not every message or value is supported by every unit or firmware; only send what you know your unit accepts.
+
 If you find this useful please consider supporting me by buying me a coffee. Thank you!
 
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/jvn5gy8fdy)
@@ -80,6 +84,29 @@ samsung_nasa:
 
 The nasa_client configuration options are to do with ensuring NASA message delivery via a retry mechansim. Thanks and acknowledgment go to atanasenko for the [retry mechanism.](https://github.com/omerfaruk-aran/esphome_samsung_hvac_bus/commit/1030af3bcc4f3dc688be643e0c2ae65b6401fcc5)
 
+### Addressed reads
+
+```yaml
+samsung_nasa:
+  addressed_reads: true
+```
+
+By default the read after boot is broadcast. Some units do not answer a broadcast read, for example when the unit address was changed (e.g. 20.01.00 after a MIM-B19N Modbus interface was fitted), so all values stay unknown until the unit sends them on its own. With `addressed_reads: true` the read after boot is sent to each configured device address instead, and the read that confirms a write goes to the device that was written to. Like broadcast reads, addressed reads are queued and sent in batches of 10 messages every 200 ms. Without the option nothing changes.
+
+### Debug output
+
+- `debug_log_messages`: every received value as `Src:… Dst:… 0x4238 = 326 n=1234`, plus the packets of non-notification types.
+- `debug_log_undefined_messages`: values the component has no definition for, also with `n=`.
+- `debug_log_messages_raw`: the unmodified bytes of every packet (valid and rejected), split into parts of at most 160 bytes so no line is cut off by syslog or the API log:
+  `RAW s=2C81A9D1 n=1234 ok len=64 p=1/1 3200402000FF…34`
+
+`n` is a receive number that counts every packet since boot, including rejected ones. It links each value line to its packet and its RAW line, and a gap in `n` shows a lost or rejected packet. `s` is a random session id per boot.
+
+While any of the three options is on, a statistics line is logged once a minute (counters since boot):
+`STATS s=2C81A9D1 n=666264 ok=665340 size=66 end=584 crc=274 uart=0`
+(`ok` = valid packets, `size` = length out of range, `end` = wrong end byte, `crc` = checksum error, `uart` = UART read errors).
+Warnings for rejected packets name the reason and `n`; their bytes are in the RAW lines when `debug_log_messages_raw` is on.
+
  - **silence_interval**: (Optional) The time to wait since the last wire activity before sending. 
  - **retry_interval**: (Optional) The minimum time before a retry attempt.  
  - **min_retries**: (Optional) The minimum number of retries, even beyond timeout. 
@@ -95,7 +122,6 @@ number:
   - platform: samsung_nasa
     message: 0x4201
     name: "Zone 1 Target Temp"
-    internal: true
     nasa_device_id: nasa_device_1
     id: zone_target_temp
 
@@ -110,12 +136,14 @@ These are the only fields you need to provide. All other fields such as unit of 
 
 ### Supported Commands  
 
-| NASA Code | NASA Label                        | Description                            |
-|-----------|-----------------------------------|--------------------------------------- |
-| 0x4201    | VAR_IN_TEMP_TARGET_F              | (Zone 1) Target Temperature            |
-| 0x4206    | VAR_IN_TEMP_TARGET_ZONE2_F        | (Zone 2) Target Temperature            |
-| 0x4235    | VAR_IN_TEMP_WATER_HEATER_TARGET_F | DHW Target Temperature                 |
-| 0x4247    | VAR_IN_TEMP_WATER_OUTLET_TARGET_F | Water Outlet Target Temperature.       |
+| NASA Code | NASA Label                              | Description                            |
+|-----------|-----------------------------------------|--------------------------------------- |
+| 0x4201    | VAR_IN_TEMP_TARGET_F                    | Zone 1 Target Temperature              |
+| 0x42D6    | VAR_IN_TEMP_TARGET_ZONE2_F              | Zone 2 Target Temperature              |
+| 0x4235    | VAR_IN_TEMP_WATER_HEATER_TARGET_F       | DHW Target Temperature                 |
+| 0x4247    | VAR_IN_TEMP_WATER_OUTLET_TARGET_F       | Zone 1 Water Outlet Target Temperature |
+| 0x4248    | VAR_IN_TEMP_WATER_LAW_TARGET_F          | Water Law Target Temperature           |
+| 0x42D7    | VAR_IN_TEMP_WATER_OUTLET_TARGET_ZONE2_F | Zone 2 Water Outlet Target Temperature |
 
 ### Supported FSVs  
 
@@ -125,7 +153,9 @@ Refer to p.24 onwards of the [MIM-E03EN user manual PDF](MIM-E03EN.pdf).
 2032, 2051, 2052, 2061, 2062, 2071, 2072, 3021, 3022, 3023, 3024, 3025, 3026, 3032, 3033,
 3043, 3044, 3045, 3052, 3046, 3081, 3082, 3083, 4012, 4013, 4024, 4025, 4033, 4042, 4043, 
 4044, 4045, 4046, 4052, 4053, 5011, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5021, 5023,
-5082, 5083, 5092, 5093
+5031, 5032, 5061, 5082, 5083, 5092, 5093
+
+5031 and 5032 are TDM variables (TDM products only); on other units they are reported but have no effect.
 
 
 You can find a list of supported commands and FSVs in the [python configuration file for number components.](/components/samsung_nasa/nasa/numbers.py)
@@ -183,17 +213,18 @@ So for example message 0x4066 (hot water mode):
 
 ### Supported Commands  
 
-| NASA Code | NASA Label                        | Description                            |
-|-----------|-----------------------------------|--------------------------------------- |
-| 0x4001    | ENUM_IN_OPERATION_MODE            | Operation mode (eg. Auto, Heat, Cool)  |
-| 0x4066    | ENUM_IN_WATER_HEATER_MODE         | DHW mode (eco, standard, power, force) |
-| 0x406F    | ENUM_IN_REFERENCE_EHS_TEMP        | Temperature Reference (Room, Water Out)|
+| NASA Code | NASA Label                  | Description                                     |
+|-----------|-----------------------------|-------------------------------------------------|
+| 0x4001    | ENUM_IN_OPERATION_MODE      | Operation mode (eg. Auto, Heat, Cool)           |
+| 0x4066    | ENUM_IN_WATER_HEATER_MODE   | DHW mode (eco, standard, power, force)          |
+| 0x406F    | ENUM_IN_REFERENCE_EHS_TEMP  | Temperature Reference (Room, Water Out)         |
+| 0x8003    | ENUM_OUT_OPERATION_HEATCOOL | Cool/heat mode (Cool, Heat, CoolMain, HeatMain) |
 
 ### Supported FSVs  
 
 Refer to p.24 onwards of the [MIM-E03EN user manual PDF](MIM-E03EN.pdf).
 
-2041, 2081, 2091, 2092, 2093, 3011, 3042, 3061, 3071, 4011, 4021, 4022, 4041, 4051, 4052, 4053
+2041, 2081, 2091, 2092, 2093, 3011, 3042, 3061, 3071, 4011, 4021, 4022, 4041, 4051, 5042, 5043
 
 
 
@@ -207,13 +238,11 @@ switch:
     message: 0x4065
     nasa_device_id: nasa_device_1
     name: "DHW Power"
-    internal: true
     id: dhw_power_switch
   - platform: samsung_nasa
     message: 0x4000
     nasa_device_id: nasa_device_1
     name: "Zone 1 Power"
-    internal: true
     id: zone_power
 ```
  
@@ -238,13 +267,14 @@ switches = {
 
 ### Supported Commands  
 
-| NASA Code | NASA Label                          | Description                            |
-|-----------|-------------------------------------|--------------------------------------- |
-| 0x4065    | ENUM_IN_WATER_HEATER_POWER          | DHW On/Off control                     |
-| 0x4000    | ENUM_IN_OPERATION_POWER             | Zone 1 heating On/Off control          |
-| 0x406D    | ENUM_IN_OUTING_MODE                 | Outing On/Off control                  |
-| 0x411E    | ENUM_IN_OPERATION_POWER_ZONE2.      | Zone 2 heating On/Off control          |
-| 0x4111    | ENUM_IN_OPERATION_AUTOMATIC_CLEANING| Turn on/off automatic cleaning         |
+| NASA Code | NASA Label                           | Description                            |
+|-----------|--------------------------------------|----------------------------------------|
+| 0x4000    | ENUM_IN_OPERATION_POWER              | Zone 1 heating On/Off control          |
+| 0x4046    | ENUM_IN_SILENCE                      | Silence mode  On/Off control           |
+| 0x4065    | ENUM_IN_WATER_HEATER_POWER           | DHW On/Off control                     |
+| 0x406D    | ENUM_IN_OUTING_MODE                  | Outing On/Off control                  |
+| 0x411E    | ENUM_IN_OPERATION_POWER_ZONE2.       | Zone 2 heating On/Off control          |
+| 0x4111    | ENUM_IN_OPERATION_AUTOMATIC_CLEANING | Turn on/off automatic cleaning         |
 
 ### Supported FSVs  
 
@@ -252,6 +282,90 @@ Refer to p.24 onwards of the [MIM-E03EN user manual PDF](MIM-E03EN.pdf).
 
 3031, 3041, 3051, 4023, 4031, 4032, 4061, 5022, 5041, 5051, 5081, 5091, 5094  
 
+## Text Sensor
+
+Text sensor components are read-only. They monitor internal system states and translate raw NASA protocol values into human-readable text. These are useful for Home Assistant dashboards. If no name field is provided the component will automatically provide a meaningful name
+
+```yaml
+text_sensor:
+  - platform: samsung_nasa
+    message: 0x8001 # Outdoor unit status
+    nasa_device_id: nasa_device_2
+```
+
+ A list of available text sensors can be found in [text_sensors.py](/components/samsung_nasa/nasa/text_sensors.py) which is used to auto configure the text sensor components.
+
+
+### Supported Text Sensors
+
+| NASA Code | NASA Label                    | Description                                    |
+|-----------|-------------------------------|------------------------------------------------|
+| 0x4002    | ENUM_IN_OPERATION_MODE_REAL   | Real-time active mode (e.g., Heat, Cool)       |
+| 0x4066    | ENUM_IN_WATER_HEATER_MODE     | DHW mode (Economic, Standard, Power, Force)    |
+| 0x4067    | ENUM_IN_3WAY_VALVE            | Water flow diversion (Heating vs DHW Tank)     |
+| 0x8000    | ENUM_OUT_OPERATION_SERVICE_OP | Indoor unit defrost operation steps            |
+| 0x8001    | ENUM_OUT_OPERATION_ODU_MODE   | Outdoor unit status (Normal, Deice, Vacuum etc)|
+| 0x8061    | ENUM_OUT_DEICE_STEP_INDOOR    | Defrost cycle progress (Stage 1, 2, 3 etc)     |
+| 0x8235    | VAR_OUT_ERROR_CODE            | Full system diagnostics and error descriptions |
+
+### Translations and Mappings
+
+It is possible to override the default text returned by the text sensor using the optional mapping field. Refer to [text_sensors.py](/components/samsung_nasa/nasa/text_sensors.py) for the possible numeric values returned by the controller.
+
+```yaml
+text_sensor:
+  - platform: samsung_nasa
+    message: 0x4067
+    name: "Drei-Wege-Ventil" # Specify your own name for the sensor
+    mapping: # <<== Optional mapping field. Specify all or a subset of the mappings
+      0: "Heizbetrieb (Raum)"
+      1: "Warmwasserspeicher"
+```
+
+### Structure messages
+
+Messages of NASA type *structure* (e.g. `0x0600`, `0x0608`, `0x060C`) carry a block of bytes instead of a number. A text
+sensor shows them as text if the content is printable, otherwise as hex. Known layouts are formatted automatically
+(verified on an EHS Mono) and can be selected with `structure_format` (`hex`, `dbcode`, `dbcode_inverter`, `product_option`). Further verified structures:
+`0x061A` product model name and `0x0605` location (text), `0x0607` serial number (text), `0x8601` inverter micom
+(`dbcode_inverter`, e.g. `DB91-02411A 100004`):
+
+```yaml
+text_sensor:
+  - platform: samsung_nasa
+    message: 0x0608               # main micom, e.g. "DB91-02103B 231108" (dbcode is the default for 0x0608/0x060C)
+    nasa_device_id: samsung_indoor
+    name: "Indoor main micom"
+  - platform: samsung_nasa
+    message: 0x0600               # product option, e.g. "[0]12300-[1]10000-[2]00000-[3]00002"
+    nasa_device_id: samsung_indoor
+    name: "Product option"
+  - platform: samsung_nasa
+    message: 0x860D
+    nasa_device_id: samsung_outdoor
+    name: "Outdoor model information"
+    structure_format: hex         # e.g. "08 08 00 12 33"
+```
+
+### Large numeric values
+
+Sensor components publish a 32-bit float, which holds integers exactly only up to 2^24 (16,777,216). Larger values
+lose their lowest bits: e.g. `0x8404` = 75530754 (`0x04808202`) arrives in Home Assistant as 75530752 (`0x04808200`),
+so a change of bit 1 is not visible at all. Energy counters such as `0x8414` or `0x4427` are affected too once they
+exceed 2^24. For an exact value use a text sensor (without mapping); `numeric_format: hex` shows the bit pattern:
+
+```yaml
+text_sensor:
+  - platform: samsung_nasa
+    message: 0x8404
+    nasa_device_id: samsung_outdoor
+    name: "Outdoor 0x8404 exact"   # e.g. "75530754"
+  - platform: samsung_nasa
+    message: 0x8404
+    nasa_device_id: samsung_outdoor
+    name: "Outdoor 0x8404 hex"
+    numeric_format: hex            # e.g. "0x04808202"
+```
 
 ## Sensor   
 
@@ -293,28 +407,66 @@ Here is the python entry that configures the above DHW Temperature sensor:
 },
 ```
 
-| NASA Code | NASA Label                                | Description                            |
-|-----------|-------------------------------------------|--------------------------------------- |
-| 0x24FC    | LVAR_NM_OUT_SENSOR_VOLTAGE                | Heat pump voltage                      |
-| 0x4038    | ENUM_IN_STATE_HUMIDITY_PERCENT            | Only available with A/C units          |
-| 0x4067    | ENUM_IN_3WAY_VALVE                        | DHW valve (0=heat, 1=tank)             |
-| 0x4069    | ENUM_IN_THERMOSTAT1                       | Zone 1 input signal from external stat |
-| 0x406A    | ENUM_IN_THERMOSTAT2                       | Zone 2 input signal from external stat |
-| 0x4089    | ENUM_IN_STATE_WATER_PUMP                  | Primary water pump status              |
-| 0x408A    | ENUM_IN_2WAY_VALVE                        | Zone control valve status              |
-| 0x4236    | VAR_IN_TEMP_WATER_IN_F                    | Flow return temperature                |
-| 0x4237    | VAR_IN_TEMP_WATER_TANK_F                  | DHW tank temperature                   |
-| 0x4238    | VAR_IN_TEMP_WATER_OUT_F                   | Flow temperature                       |
-| 0x4203    | VAR_IN_TEMP_ROOM_F                        | Zone 1 room temperature                |
-| 0x4204    | VAR_IN_TEMP_ZONE2_F                       | Zone 2 room temperature                |
-| 0x42E9    | VAR_IN_FLOW_SENSOR_CALC                   | Flow rate sensor (l/min)               |
-| 0x4426    | LVAR_IN_4426                              | Heat pump produced energy (last minute)|
-| 0x4427    | LVAR_IN_4427                              | Heat pump produced energy (total)      |
-| 0x8204    | VAR_OUT_SENSOR_AIROUT                     | Outdoor temperature                    |
-| 0x8217    | VAR_OUT_SENSOR_CT1                        | Outdoor current (Amps)                 |
-| 0x8235    | VAR_OUT_ERROR_CODE                        | Error code (0 = OK)                    |
-| 0x8413    | LVAR_OUT_CONTROL_WATTMETER_1W_1MIN_SUM    | Heat pump consumed energy (last minute)|
-| 0x8414    | LVAR_OUT_CONTROL_WATTMETER_ALL_UNIT_ACCUM | Heat pump consumed energy (total)      |
+| NASA Code | NASA Label                                | Description                             |
+|-----------|-------------------------------------------|-----------------------------------------|
+| 0x24FC    | LVAR_NM_OUT_SENSOR_VOLTAGE                | Heat pump voltage                       |
+| 0x4002    | ENUM_IN_OPERATION_MODE_REAL               | Current operation mode                  |
+| 0x4038    | ENUM_IN_STATE_HUMIDITY_PERCENT            | Only available with A/C units           |
+| 0x4067    | ENUM_IN_3WAY_VALVE                        | DHW valve (0=heat, 1=tank)              |
+| 0x4069    | ENUM_IN_THERMOSTAT1                       | Zone 1 input signal from external stat  |
+| 0x406A    | ENUM_IN_THERMOSTAT2                       | Zone 2 input signal from external stat  |
+| 0x4089    | ENUM_IN_STATE_WATER_PUMP                  | Water pump (0=Off, 1=On)                |
+| 0x408A    | ENUM_IN_2WAY_VALVE                        | Zone control valve status               |
+| 0x40C4    | ENUM_IN_WATERPUMP_PWM_VALUE               | PWM Water Pump Status (%)               |
+| 0x4202    | VAR_IN_DHW_HEAT_UNTIL                     | Heat DHW until this temperature         |
+| 0x4204    | VAR_IN_WATER_OUT_TW2                      | Similar to 0x4238 but 2 degrees lower   |
+| 0x4205    | VAR_IN_TEMP_EVA_IN_F                      | EVA return temperature                  |
+| 0x4206    | VAR_IN_TEMP_EVA_OUT_F                     | EVA flow temperature                    |
+| 0x4236    | VAR_IN_TEMP_WATER_IN_F                    | Flow return temperature                 |
+| 0x4237    | VAR_IN_TEMP_WATER_TANK_F                  | DHW tank temperature                    |
+| 0x4238    | VAR_IN_TEMP_WATER_OUT_F                   | Flow temperature                        |
+| 0x4203    | VAR_IN_TEMP_ROOM_F                        | Zone 1 room temperature                 |
+| 0x427F    | VAR_IN_TEMP_WATER_LAW_F                   | Water law target flow temperature       |
+| 0x42D4    | VAR_IN_TEMP_ZONE2_F                       | Zone 2 room temperature                 |
+| 0x42D8    | VAR_IN_TEMP_WATER_OUTLET_ZONE1_F          | Zone 1 water outlet temperature         |
+| 0x42D9    | VAR_IN_TEMP_WATER_OUTLET_ZONE2_F          | Zone 2 water outlet temperature         |
+| 0x42E8    | VAR_IN_FLOW_SENSOR_VOLTAGE                | Flow sensor voltage                     |
+| 0x42E9    | VAR_IN_FLOW_SENSOR_CALC                   | Flow rate sensor (l/min)                |
+| 0x4284    | NASA_INDOOR_POWER_CONSUMPTION             | Indoor unit power consumption           |
+| 0x4423    | LVAR_IN_MINS_SINCE_INST                   | Mins since installation (unit: days)    |
+| 0x4424    | LVAR_IN_MINS_ACTIVE_SINCE_INST            | Mins active since inst. (unit: hours)   |
+| 0x4426    | LVAR_IN_4426                              | Heat pump produced energy (last minute) |
+| 0x4427    | LVAR_IN_4427                              | Heat pump produced energy (total)       |
+| 0x8000    | ENUM_OUT_OPERATION_SERVICE_OP             | Outdoor unit service modes              |
+| 0x8001    | ENUM_OUT_OPERATION_ODU_MODE               | Outdoor unit driving Modes              |
+| 0x8061    | ENUM_OUT_DEICE_STEP_INDOOR                | Defrost operation steps                 |
+| 0x8204    | VAR_OUT_SENSOR_AIROUT                     | Outdoor temperature                     |
+| 0x8206    | VAR_OUT_SENSOR_HIGHPRESS                  | High pressure (kPa)                     |
+| 0x8208    | VAR_OUT_SENSOR_LOWPRESS                   | Low pressure (kPa)                      |
+| 0x820A    | VAR_OUT_SENSOR_DISCHARGE1                 | Compresor discharge temperature         |
+| 0x8217    | VAR_OUT_SENSOR_CT1                        | Outdoor current (Amps)                  |
+| 0x8218    | VAR_OUT_SENSOR_CONDOUT                    | Heat exchanger outlet temperature       |
+| 0x821A    | VAR_OUT_SENSOR_SUCTION                    | Compresor suction temperature           |
+| 0x821C    | VAR_OUT_SENSOR_DOUBLETUBE                 | Double tube temperature                 |
+| 0x821E    | VAR_OUT_SENSOR_EVIIN                      | EVI return temperature                  |
+| 0x8220    | VAR_OUT_SENSOR_EVIOUT                     | EVI flow temperature                    |
+| 0x8235    | VAR_OUT_ERROR_CODE                        | Error code (0 = OK)                     |
+| 0x8236    | VAR_OUT_CONTROL_ORDER_CFREQ_COMP1         | Compressor instruction frequency        |
+| 0x8237    | VAR_OUT_CONTROL_TARGET_CFREQ_COMP1        | Compressor target frequency             |
+| 0x8238    | VAR_OUT_CONTROL_CFREQ_COMP1               | Compressor current frequency            |
+| 0x823B    | VAR_OUT_SENSOR_DCLINK_VOLTAGE             | Inverter DC voltage input               |
+| 0x823D    | VAR_OUT_LOAD_FANRPM1                      | Outdoor fan speed (rpm)                 |
+| 0x8240    | NASA_OUTDOOR_ODU_CAPA1                    | Capacity of outdoor unit in kW          |
+| 0x8254    | VAR_OUT_SENSOR_IPM1                       | IPM1 sensor reading (°C)                |
+| 0x827A    | VAR_OUT_CONTROL_DSH1                      | DSH1 sensor reading (°C)                |
+| 0x8280    | VAR_OUT_SENSOR_TOP1                       | TOP1 sensor reading (°C)                |
+| 0x829F    | VAR_OUT_SENSOR_SAT_TEMP_HIGH_PRESSURE     | High pressure saturation temperature    |
+| 0x82A0    | VAR_OUT_SENSOR_SAT_TEMP_LOW_PRESSURE      | Low pressure saturation temperature     |
+| 0x82DF    | VAR_OUT_SENSOR_TW1                        | TW1 sensor reading (°C)(same as 0x4238) |
+| 0x82E0    | VAR_OUT_SENSOR_TW2                        | TW2 sensor reading (°C)(same as 0x4236) |
+| 0x8411    | NASA_OUTDOOR_CONTROL_WATTMETER_1UNIT      | Outdoor unit inst. power consumed (w)   |
+| 0x8413    | LVAR_OUT_CONTROL_WATTMETER_1W_1MIN_SUM    | Heat pump consumed energy (last minute) |
+| 0x8414    | LVAR_OUT_CONTROL_WATTMETER_ALL_UNIT_ACCUM | Heat pump consumed energy (total)       |
 
 Bear in mind that VAR_OUT type NASA Labels mean that you will need to assign the outdoor device to the component as it is the external heat pump unit that reports this data.
 
@@ -322,18 +474,22 @@ Bear in mind that VAR_OUT type NASA Labels mean that you will need to assign the
 
 Binary sensors are read-only. They report boolean type data such as Yes/No, On/Off, Open/Closed.
 
-| NASA Code | NASA Label                        | Description                            |
-|-----------|-----------------------------------|--------------------------------------- |
-| 0x4067    | ENUM_IN_3WAY_VALVE                | 3-Way Valve: 0 = Heating; 1 = Tank     |
-| 0x4087    | ENUM_IN_BOOSTER_HEATER            | Booster Heater: 0 = Off; 1 = On        |
-| 0x406C    | ENUM_IN_BACKUP_HEATER             | Backup Heater: 0 = Off; 1 = On         |
-| 0x8010    | ENUM_OUT_LOAD_COMP1               | Compressor Running: 0 = Off; 1 = On    |
-| 0x8017    | ENUM_OUT_LOAD_HOTGAS              | Hot Gas 1 Status: 0 = Off; 1 = On      |
-| 0x8019    | ENUM_OUT_LOAD_LIQUID              | Liquid Valve Status: 0 = Off; 1 = On   |
-| 0x8021    | ENUM_OUT_LOAD_EVI_BYPASS          | EVI Bypass: 0 = Off; 1 = On            |
-| 0x801A    | ENUM_OUT_LOAD_4WAY                | 4-Way Valve Status: 0 = Off; 1 = On    |
-| 0x80AF    | ENUM_OUT_LOAD_BASEHEATER          | Base Heater Status: 0 = Off; 1 = On    |
-| 0x80D7    | ENUM_OUT_LOAD_PHEHEATER           | PHE Heater Status: 0 = Off; 1 = On     |
+| NASA Code | NASA Label                        | Description                                |
+|-----------|-----------------------------------|--------------------------------------------|
+| 0x4028    | ENUM_IN_STATE_THERMO              | Heating Status: 0 = Idle; 1 = Heating      |
+| 0x402E    | ENUM_IN_STATE_DEFROST_MODE        | Defrost Status: 0 = Idle; 1 = Defrosting   |
+| 0x4067    | ENUM_IN_3WAY_VALVE                | 3-Way Valve: 0 = Heating; 1 = Tank         |
+| 0x406C    | ENUM_IN_BACKUP_HEATER             | Backup Heater: 0 = Off; 1 = On             |
+| 0x406F    | ENUM_IN_REFERENCE_EHS_TEMP        | Reference Temp: 0 = Room; 1 = Water Out    |
+| 0x4087    | ENUM_IN_BOOSTER_HEATER            | Booster Heater: 0 = Off; 1 = On            |
+| 0x4089    | ENUM_IN_STATE_WATER_PUMP          | Primary Water Pump Status: 0 = Off; 1 = On |
+| 0x8010    | ENUM_OUT_LOAD_COMP1               | Compressor Running: 0 = Off; 1 = On        |
+| 0x8017    | ENUM_OUT_LOAD_HOTGAS              | Hot Gas 1 Status: 0 = Off; 1 = On          |
+| 0x8019    | ENUM_OUT_LOAD_LIQUID              | Liquid Valve Status: 0 = Off; 1 = On       |
+| 0x8021    | ENUM_OUT_LOAD_EVI_BYPASS          | EVI Bypass: 0 = Off; 1 = On                |
+| 0x801A    | ENUM_OUT_LOAD_4WAY                | 4-Way Valve Status: 0 = Off; 1 = On        |
+| 0x80AF    | ENUM_OUT_LOAD_BASEHEATER          | Base Heater Status: 0 = Off; 1 = On        |
+| 0x80D7    | ENUM_OUT_LOAD_PHEHEATER           | PHE Heater Status: 0 = Off; 1 = On         |
 
 ```yaml
 binary_sensor:
@@ -351,7 +507,9 @@ binary_sensor:
 
 Bear in mind that ENUM_OUT type NASA Labels mean that you will need to assign the outdoor device to the component. It is the outdoor (heat pump) unit that reports this data. Like sensors, binary sensors can also be user configured for NASA codes not listed above. See the Sensors section above on how to do this.
 
-## Automation and FSVs
+## Automations
+
+### Action: samsung_nasa.request_read
 
 Unlike NASA sensors which regularly report data without being requested, FSV values need to be requested. The samsung_nasa.request_read action enables you to request FSV values using ESPHome's powerful automation triggers and conditions. For example you can periodically request readings using ESPHome's interval component:
 
@@ -366,6 +524,14 @@ interval:
 
 In the above automation FSV values are read 30 seconds after startup and then every 30 minutes (or for example once a day).
 
+By default the read request is broadcast. With `addressed: true` the request is sent directly to the device each component belongs to, in batches of 10 messages per device. The default broadcast behaviour is unchanged.
+
+```yaml
+      - samsung_nasa.request_read:
+          id: [fsv_2011, fsv_2012]
+          addressed: true
+```
+
 Alternatively you can implement a configuration button component that when pressed will perform a read request:
 
 ```yaml
@@ -377,6 +543,227 @@ button:
       - samsung_nasa.request_read:
           id: [fsv_2011, fsv_2012, fsv_2021, fsv_2022]
 ```
+
+### Action: samsung_nasa.request_write
+
+The vast majority of commands consist of a single NASA "message" being sent to the controller. However, some commands initiated via the Samsung wired controller actually send an ordered sequence of commands under the hood (developers call this a "macro"). In order to mimic this macro behaviour you can use the samsung_nasa.request_write action. This action allows you to specify a list of (switch, number, or select) component ids and their corresponding values. Only samsung_nasa platform switches, numbers and selects can be specified. And the values must be appropriate for the type of component - i.e., true/false for switches, numeric values for numbers, and the [correct string option for selects](components/samsung_nasa/nasa/selects.py).
+
+In the following example we set the domestic hot water mode to economy, target temperature to 51.0 and power to on.
+
+```yaml
+
+select:
+  - platform: samsung_nasa
+    message: 0x4066
+    nasa_device_id: nasa_device_1
+    name: Hot Water Mode
+    id: dhw_mode
+
+switch:
+  - platform: samsung_nasa
+    message: 0x4065
+    nasa_device_id: nasa_device_1
+    name: "DHW Power"
+    id: dhw_power
+
+number:
+  - platform: samsung_nasa
+    message: 0x4235
+    nasa_device_id: nasa_device_1
+    name: DHW Target Temperature
+    id: dhw_target
+
+button:
+  - platform: template
+    name: DHW Macro
+    entity_category: config
+    on_press:
+      - samsung_nasa.request_write:
+          writes:
+            - id: dhw_mode
+              value: "Economy"
+            - id: dhw_target
+              value: 51.0
+            - id: dhw_power
+              value: true
+```
+
+You can also expose an action to Home Assistant as a service. In the following example you dynamically set the values at runtime:
+
+```yaml
+api:
+  services:
+    - service: dynamic_dhw_write
+      variables:
+        dhw_mode: string
+        dhw_target: float
+        dhw_power: bool
+      then:
+        - samsung_nasa.request_write:
+            writes:
+              - id: dhw_mode
+                value: !lambda "return dhw_mode;"
+              - id: dhw_target
+                value: !lambda "return dhw_target;"
+              - id: dhw_power
+                value: !lambda "return dhw_power;"
+```
+
+
+WARNING: Use this action with caution and only if you know what you are doing!
+
+The same as a lambda: `write(address, message, value)` sends one value as a NASA *Request*, like `samsung_nasa.request_write` does for each entry:
+
+```yaml
+      - lambda: id(nasa_controller).write("20.00.00", 0x4065, 1);
+```
+
+### Action: samsung_nasa.request_write_as
+
+`samsung_nasa.request_write` always sends a NASA *Request*. Some messages have to be sent with a different data type, e.g. as a *Write*. The samsung_nasa.request_write_as action sends one value with an explicit data type:
+
+- `nasa_device_id` (required): the device to send to.
+- `message` (required): the NASA message number.
+- `value` (required): the raw value (templatable).
+- `data_type` (optional, default `write`): `write` or `request`.
+
+```yaml
+button:
+  - platform: template
+    name: Write example
+    on_press:
+      - samsung_nasa.request_write_as:
+          nasa_device_id: nasa_device_1   # indoor unit 20.00.00
+          message: 0x4065
+          value: 1
+          data_type: write
+```
+
+The same as a lambda: `write_as(address, message, value, data_type)` with data type 2 = Write, 3 = Request:
+
+```yaml
+      - lambda: id(nasa_controller).write_as("20.00.00", 0x4065, 1, 2);
+```
+
+WARNING: Unlike `samsung_nasa.request_write`, this action does not check the value against a component's range or options. Only send messages and data types you know your unit accepts.
+
+### Action: samsung_nasa.send_structure
+
+Some diagnostic data is only sent by the outdoor/indoor unit when it is asked with a *structure* message carrying a fixed payload. The samsung_nasa.send_structure action sends exactly one such message to one device:
+
+- `nasa_device_id` (required): the device to send to.
+- `message` (required): the NASA message number, e.g. `0x461E`.
+- `data_type` (optional, default `read`): `read` or `write`, as observed on the bus for this message.
+- `payload` (optional, default empty): list of bytes, at most 255.
+
+The two requests below were tested on an EHS Mono. The ESP sends from 80.ff.00; do not run it at the same time as another device that uses this address.
+
+```yaml
+button:
+  # Error history of the indoor unit (STR_IN_ERROR_HISTORY_FOR_HASS). NASA Read, answer: 46 bytes.
+  # Never send 0x40D6 (ENUM_IN_ERROR_HISTORY_CLEAR_FOR_HASS), it clears the history.
+  - platform: template
+    name: Read error history 0x461E
+    entity_category: diagnostic
+    on_press:
+      - samsung_nasa.send_structure:
+          nasa_device_id: nasa_device_1   # indoor unit 20.00.00
+          message: 0x461E
+          data_type: read
+          payload: [0x00, 0x00, 0x00, 0x00, 0x00]
+  # Cycle data before the last error of the outdoor unit.
+  # Sent as data type Write with payload 00 01 00 00 00 00; it only starts the dump.
+  # Do not press it repeatedly: the dump is about 390 packets and occupies the bus for ~40 s.
+  - platform: template
+    name: Read cycle data before error 0x860B
+    entity_category: diagnostic
+    on_press:
+      - samsung_nasa.send_structure:
+          nasa_device_id: nasa_device_2   # outdoor unit 10.00.00
+          message: 0x860B
+          data_type: write
+          payload: [0x00, 0x01, 0x00, 0x00, 0x00, 0x00]
+```
+
+The same is available from lambdas as `id(nasa_controller).send_structure("20.00.00", 0x461E, 1, {0, 0, 0, 0, 0});` (data type 1 = Read, 2 = Write).
+
+WARNING: `send_structure` sends whatever you give it. Only send the messages documented here.
+
+#### 0x860B layout
+
+The outdoor unit answers with 30 records, one per minute, covering the 30 minutes up to the error; the last record is the error itself. Each record is 13 notification packets with one 0x860B structure each. Structure payload: `00 01`, record number (0–29), `1D` (= last record number), packet number (0–12), then the data bytes listed below (byte 0 is always `0C`). The dump was still present after the error had been reset. Only packets 0, 1 and 4 carried data on a single-compressor monobloc.
+
+*Compared* means checked value by value over all 30 records; *read off* means only checked for plausibility.
+
+| Packet | Byte | Length | Field | Scale | Check |
+|---|---|---|---|---|---|
+| 0 | 1 | 2 (LE) | Time, seconds since first record | 1 | compared |
+| 0 | 3 | 1 | O/U Total Capacity | 1 | read off |
+| 0 | 5 | 2 (LE) | Error Code | 1 | compared |
+| 0 | 7 | 1 | error unit | 1 | compared |
+| 0 | 8 | 1 | Cool/Heat (2 = Heat) | – | read off |
+| 0 | 9 | 1 | Operation Mode (2 = Normal, 7 = Prohibit) | – | read off |
+| 0 | 10 | 1 | Capacity | 1 | compared |
+| 0 | 11 | 1 | HP | 1 | compared |
+| 0 | 12 | 1 | Total Comp | 1 | read off |
+| 0 | 13 | 1 | Outdoor Fan Step | ×10 | compared |
+| 0 | 14 / 15 / 16 | 1 each | Target / Order / Current Frequency1 (Hz) | 1 | compared |
+| 0 | 23 | 1 | High Pressure | ÷10 | compared |
+| 0 | 25 | 1 | Low Pressure | ÷10 | compared |
+| 0 | 27 | 1 | Discharge1 (°C) | 1 | compared |
+| 0 | 30 | 1 | Comp Top1 (°C) | 1 | compared |
+| 0 | 33 | 1 | Compressor Current1 (A) | 1 | compared |
+| 0 | 36 | 1 | IPM1 (°C) | 1 | compared |
+| 0 | 39 | 1 | Outdoor Temp. (°C) | 1 | compared |
+| 0 | 40 | 1 | CondOut Temp. (°C) | 1 | compared |
+| 1 | 2 | 1 | Suction1 Temp. (°C) | 1 | compared |
+| 1 | 3 / 4 | 1 each | EVI IN / EVI OUT (°C) | 1 | compared |
+| 1 | 5 | 1 | Main EEV1 (steps) | ×10 | compared |
+| 1 | 6 / 7 | 1 each | EVI EEV / EVI SOL EEV | ×10? | only 0 seen |
+| 1 | 9 | 1 | bit 1 = Comp1 on | – | read off |
+| 4 | 25–28 | 1 each | Indoor: Set Temperature, Eva In1, Tw1, Tw2 (°C) | 1 | read off |
+
+Bytes not listed were 0 or constant; the second compressor and unused unit blocks are not part of this table. 0x461E returned 46 zero bytes in every read so far (also after errors), so its layout is unknown.
+
+#### 0x860B request modes
+
+Byte 1 of the 0x860B request payload (`00 <mode> 00 00 00 00`, data type `write`, sent to the outdoor unit) selects which record the outdoor unit sends. All answers use the same framing: byte 1 echoes the mode, bytes 2/3 are the record (or first slot) / last one, bytes 4/5 the packet / last packet, data from byte 6.
+
+| Mode | Content | Answer | Tested |
+|---|---|---|---|
+| 1 | Cycle data before the last error (layout above) | 30 records × 13 packets | yes, data |
+| 2 | Test run cycle data | 60 records × 13 packets | yes, empty (no test run stored) |
+| 3 | Error code history | 16 packets, 200 entries | yes, data (see below) |
+| 4 | Key input data | 5 packets, 200 bytes | yes, empty (all `FF`) |
+| 5 | Appears to reset a counter | – | **not tested, do not send** |
+| 6 | Refrigerant cycle data | 6 records × 13 packets | yes, empty (all `FF`) |
+
+The stored data survives an error reset and power cuts. Communication errors (E201/E202) did not replace the stored cycle data in testing.
+
+#### Error code history (0x860B mode 3)
+
+```yaml
+button:
+  - platform: template
+    name: Read outdoor error code history 0x860B
+    entity_category: diagnostic
+    on_press:
+      - samsung_nasa.send_structure:
+          nasa_device_id: nasa_device_2   # outdoor unit 10.00.00
+          message: 0x860B
+          data_type: write
+          payload: [0x00, 0x03, 0x00, 0x00, 0x00, 0x00]
+```
+
+The outdoor unit answers with 16 notification packets. Structure payload: `00 03`, first slot of this packet (`00`, `0D`, `1A`, … in steps of 13), `C7` (= last slot 199), `00 00`, then up to 13 entries of 3 bytes:
+
+| Byte | Content |
+|---|---|
+| 0 | error unit: `C8` (200) = outdoor unit, `00` = indoor/hydro unit codes |
+| 1 | error code, low byte |
+| 2 | error code, high byte (E438 = `B6 01`) |
+
+`FF FF FF` marks an empty slot. The buffer holds 200 entries, oldest first, without timestamps; new entries are appended at the end. In testing, the most recent entries matched the known order of errors. The error unit value 200 matches the "error unit" column of the cycle data (packet 0, byte 7).
 
 ## Climate Component
 
@@ -412,7 +799,6 @@ switch:
     message: 0x4065
     nasa_device_id: nasa_device_1
     name: "DHW Power"
-    internal: true
     id: dhw_power_switch
 ```
 
@@ -435,7 +821,6 @@ number:
   - platform: samsung_nasa
     message: 0x4235
     name: DHW Target Temperature
-    internal: true
     nasa_device_id: nasa_device_1
     id: hot_water_target_temp
 ```
@@ -449,7 +834,6 @@ sensor:
     message: 0x4067
     nasa_device_id: nasa_device_1
     name: "3-Way Valve"
-    internal: true
     id: three_way_valve 
 
 climate:
@@ -484,6 +868,47 @@ select:
     name: Hot Water Mode
     id: hotwater_mode
 ```
+
+## Advanced Climate Component: Climate Modes
+
+In most cases the default behaviour of the samsung_nasa framework climate component suffices, i.e, simply turn the heating zone or hot water on (heat) or off. However, advanced users also have the ability to specify climate modes. This is done by specifying two additional fields. Firstly, you can explicitly link the climate component to the 0x4001 select component (operation/climate mode). The options available with 0x4001 are: "Heat", "Cool", "Auto", "Dry" and "Fan". Secondly, not all of these modes may be required so you can use the supported_modes field to show only the modes your specific indoor unit or zone uses (i.e., hiding the "Cool" mode).
+
+```yaml
+climate:
+  - platform: samsung_nasa
+    name: "Zone 1"
+    # The power switch (Register 0x4000)
+    power_switch_id: nasa_power_switch     
+    # NEW: The mode select (Register 0x4001)
+    # Linking this allows ESPHome to force the mode when turning on
+    mode_select_id: nasa_mode_select    
+    # NEW: UI Filtering
+    # Only these options will appear in Home Assistant
+    supported_modes:                   
+      - HEAT
+      - COOL
+```
+Available options for supported_modes:
+
+| YAML Value  | ESPHome Enum Constant    | NASA Register (0x4001) Mapping      |
+| :---        | :---                     | :---                                |
+| `OFF`       | `CLIMATE_MODE_OFF`       | Handled via Power Register (0x4000) |
+| `HEAT`      | `CLIMATE_MODE_HEAT`      | Maps to the string `"Heat"`         |
+| `COOL`      | `CLIMATE_MODE_COOL`      | Maps to the string `"Cool"`         |
+| `HEAT_COOL` | `CLIMATE_MODE_HEAT_COOL` | Maps to the string `"Auto"`         |
+| `DRY`       | `CLIMATE_MODE_DRY`       | Maps to the string `"Dry"`          |
+| `FAN_ONLY`  | `CLIMATE_MODE_FAN_ONLY`  | Maps to the string `"Fan"`          |
+
+### Logic Flow
+
+In this scenario the climate component now manages the relationship between the Power Switch and the Mode Select register to ensure they never get out of sync.
+
+1. Commanding: When you select "Cool" in Home Assistant, the component first ensures the NASA Power register is ON, then sends the "Cool" command to the NASA Mode register.
+
+2. Memory: If the unit is turned off via the NASA framework, the ESPHome component "bookmarks" the current mode.
+
+3. Restore: On a "Power On" command, it re-issues the bookmarked mode to the 0x4001 register, ensuring the unit doesn't default to an unwanted state (like Fan Only).
+
 ## What if My System Uses 3rd Party Thermostats?
 
 Whilst you won't be able to use the samsung_nasa platform climate control you can still turn the heating zone on/off and report whether or not 3rd party thermostats are calling for heat. Note that when your heat pump is configured to use 3rd party thermostats to control heating zone valves (rather than the Samsung wired controller acting as thermostat with zone control enabled) the MIM control board will not use pins B9/B10, B13/B14 (switched live output for zone valve control). Instead try something like this:

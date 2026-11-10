@@ -1,10 +1,15 @@
 from esphome import automation
 import esphome.codegen as cg
 import esphome.config_validation as cv
+from esphome.core import CORE
 from esphome.components import uart
 from esphome import pins
 from esphome.cpp_helpers import gpio_pin_expression
-from .nasa.const import ADDRESS_CLASS_UNDEFINED
+from .nasa.const import (
+    ADDRESS_CLASS_UNDEFINED,
+    MODELS,
+    NASA_MODEL
+)
 from esphome.const import (
     CONF_ID, 
     CONF_FLOW_CONTROL_PIN
@@ -12,7 +17,8 @@ from esphome.const import (
 import re
 from .nasa.const import (
     NASA_LABEL,
-    NASA_MODE
+    NASA_MODE,
+    NASA_TYPE
 )
 from .nasa.nasa import (
     samsung_nasa_ns, 
@@ -20,16 +26,21 @@ from .nasa.nasa import (
     address_class,
     CONTROLLER_MODE_STATUS, 
     ADDRESS_CLASS_LABELS,
-    NASA_Base
+    NASA_Base,
+    NASA_Write
 )
 
 
 MULTI_CONF = False
 CODEOWNERS = ["Beormund"]
 DEPENDENCIES = ["uart"]
+MODEL_REGISTRY = {}
 
 NASA_Controller = samsung_nasa_ns.class_("NASA_Controller", cg.PollingComponent)
 NASA_Request_Read_Action = samsung_nasa_ns.class_("NASA_Request_Read_Action")
+NASA_Request_Write_Action = samsung_nasa_ns.class_("NASA_Request_Write_Action")
+NASA_Send_Structure_Action = samsung_nasa_ns.class_("NASA_Send_Structure_Action")
+NASA_Request_Write_As_Action = samsung_nasa_ns.class_("NASA_Request_Write_As_Action")
 NASA_Client = samsung_nasa_ns.class_("NASA_Client", cg.PollingComponent, uart.UARTDevice)
 NASA_Device = samsung_nasa_ns.class_("NASA_Device")
 NASA_CONTROLLER_ID = "nasa_controller_id"
@@ -46,6 +57,7 @@ NASA_DEVICES = "devices"
 NASA_DEBUG_LOG_MESSAGES = "debug_log_messages"
 NASA_DEBUG_LOG_MESSAGES_RAW = "debug_log_messages_raw"
 NASA_DEBUG_LOG_UNDEFINED_MESSAGES = "debug_log_undefined_messages"
+NASA_ADDRESSED_READS = "addressed_reads"
 address_pattern = re.compile("([0-9a-f]{2})(?:\\.[0-9a-f]{2}){2}", re.IGNORECASE)
 
 def device_validator(config):
@@ -85,8 +97,7 @@ client_schema = cv.Schema(
         cv.Optional(NASA_MIN_RETRIES, default= 1): cv.int_range(1, 10),
         cv.Optional(NASA_SEND_TIMEOUT, default=4000): cv.int_range(1000, 10000)                    
     }
-)
-
+).extend(cv.polling_component_schema("10s"))
 
 CONFIG_SCHEMA = cv.Schema(
         {
@@ -95,10 +106,11 @@ CONFIG_SCHEMA = cv.Schema(
             cv.Optional(NASA_DEBUG_LOG_MESSAGES, default=False): cv.boolean,
             cv.Optional(NASA_DEBUG_LOG_MESSAGES_RAW, default=False): cv.boolean,
             cv.Optional(NASA_DEBUG_LOG_UNDEFINED_MESSAGES, default=False): cv.boolean,
-            cv.Required(NASA_DEVICES): cv.ensure_list(device_schema)
+            cv.Optional(NASA_ADDRESSED_READS, default=False): cv.boolean,
+            cv.Required(NASA_DEVICES): cv.ensure_list(device_schema),
+            cv.Optional(NASA_MODEL, default="STANDARD"): cv.one_of(*MODELS, upper=True)
         }
     ).extend(uart.UART_DEVICE_SCHEMA).extend(cv.polling_component_schema("30s"))
-
 
 nasa_item_base_schema = cv.Schema( 
     {
@@ -112,14 +124,12 @@ nasa_item_base_schema = cv.Schema(
 @automation.register_action(
     "samsung_nasa.request_read",
     NASA_Request_Read_Action,
-    cv.All(
-        cv.Schema(
-            {
-                cv.GenerateID(NASA_CONTROLLER_ID): cv.use_id(NASA_Controller),
-                cv.Required(CONF_ID): cv.ensure_list(cv.use_id(NASA_Base))
-            }
-        )
-    )
+    cv.Schema({
+        cv.GenerateID(NASA_CONTROLLER_ID): cv.use_id(NASA_Controller),
+        cv.Required(CONF_ID): cv.ensure_list(cv.use_id(NASA_Base)),
+        cv.Optional("addressed", default=False): cv.boolean,
+    }),
+    synchronous=False
 )
 async def request_read_to_code(config, action_id, template_arg, args):
     parent = await cg.get_variable(config[NASA_CONTROLLER_ID])
@@ -129,11 +139,109 @@ async def request_read_to_code(config, action_id, template_arg, args):
         comps.append(comp)
     var = cg.new_Pvariable(action_id, template_arg, parent)
     cg.add(var.request_read(comps))
+    if config["addressed"]:
+        cg.add(var.set_addressed(True))
+    return var
+
+@automation.register_action(
+    "samsung_nasa.request_write",
+    NASA_Request_Write_Action,
+    cv.Schema({
+        cv.GenerateID(NASA_CONTROLLER_ID): cv.use_id(NASA_Controller),
+        cv.Required("writes"): cv.ensure_list(
+            cv.Schema({
+                cv.Required(CONF_ID): cv.use_id(NASA_Write),
+                cv.Required("value"): cv.templatable(cv.Any(cv.float_, cv.boolean, cv.string_strict)),
+            })
+        ),
+    }),
+    synchronous=False
+)
+async def request_write_to_code(config, action_id, template_arg, args):
+    parent = await cg.get_variable(config[NASA_CONTROLLER_ID])
+    var = cg.new_Pvariable(action_id, template_arg, parent)
+    
+    for write_conf in config["writes"]:
+        id_obj = write_conf[CONF_ID]
+        
+        actual_comp_config = None
+        for domain in ["select", "number", "switch"]:
+            if domain in CORE.config:
+                for item in CORE.config[domain]:
+                    if item.get(CONF_ID) == id_obj:
+                        actual_comp_config = item
+                        break
+        
+        nasa_type = actual_comp_config.get(NASA_TYPE) if actual_comp_config else "number"
+        
+        if nasa_type == "select":
+            res_type = cg.std_string
+        elif nasa_type == "switch":
+            res_type = cg.bool_
+        else:
+            res_type = cg.float_
+
+        comp = await cg.get_variable(id_obj)
+        template_val = await cg.templatable(write_conf["value"], args, res_type)
+        cg.add(var.add_write(comp, template_val))
+            
+    return var
+
+WRITE_AS_DATA_TYPES = {"write": 2, "request": 3}
+
+@automation.register_action(
+    "samsung_nasa.request_write_as",
+    NASA_Request_Write_As_Action,
+    cv.Schema({
+        cv.GenerateID(NASA_CONTROLLER_ID): cv.use_id(NASA_Controller),
+        cv.Required(NASA_DEVICE_ID): cv.use_id(NASA_Device),
+        cv.Required("message"): cv.hex_uint16_t,
+        cv.Required("value"): cv.templatable(cv.int_),
+        cv.Optional("data_type", default="write"): cv.one_of(*WRITE_AS_DATA_TYPES, lower=True),
+    }),
+    synchronous=False
+)
+async def request_write_as_to_code(config, action_id, template_arg, args):
+    parent = await cg.get_variable(config[NASA_CONTROLLER_ID])
+    device = await cg.get_variable(config[NASA_DEVICE_ID])
+    var = cg.new_Pvariable(action_id, template_arg, parent)
+    cg.add(var.set_address(device.get_address()))
+    cg.add(var.set_message(config["message"]))
+    cg.add(var.set_data_type(WRITE_AS_DATA_TYPES[config["data_type"]]))
+    template_val = await cg.templatable(config["value"], args, cg.int32)
+    cg.add(var.set_value(template_val))
+    return var
+
+STRUCTURE_DATA_TYPES = {"read": 1, "write": 2}
+
+@automation.register_action(
+    "samsung_nasa.send_structure",
+    NASA_Send_Structure_Action,
+    cv.Schema({
+        cv.GenerateID(NASA_CONTROLLER_ID): cv.use_id(NASA_Controller),
+        cv.Required(NASA_DEVICE_ID): cv.use_id(NASA_Device),
+        cv.Required("message"): cv.hex_uint16_t,
+        cv.Optional("data_type", default="read"): cv.one_of(*STRUCTURE_DATA_TYPES, lower=True),
+        cv.Optional("payload", default=[]): cv.All(cv.ensure_list(cv.hex_uint8_t), cv.Length(max=255)),
+    }),
+    synchronous=False
+)
+async def send_structure_to_code(config, action_id, template_arg, args):
+    parent = await cg.get_variable(config[NASA_CONTROLLER_ID])
+    device = await cg.get_variable(config[NASA_DEVICE_ID])
+    var = cg.new_Pvariable(action_id, template_arg, parent)
+    cg.add(var.set_address(device.get_address()))
+    cg.add(var.set_message(config["message"]))
+    cg.add(var.set_data_type(STRUCTURE_DATA_TYPES[config["data_type"]]))
+    cg.add(var.set_payload(config["payload"]))
     return var
 
 async def to_code(config):
     conf_client = config[NASA_CLIENT]
-    client_var = cg.new_Pvariable(conf_client[NASA_CLIENT_ID])
+    # Extract the client's specific interval from its nested schema map
+    client_interval = conf_client["update_interval"]
+    # Pass the interval into the updated C++ class constructor
+    client_var = cg.new_Pvariable(conf_client[NASA_CLIENT_ID], client_interval)
     if (conf_pin:= conf_client.get(CONF_FLOW_CONTROL_PIN)) is not None:
         pin = await gpio_pin_expression(conf_pin)
         cg.add(client_var.set_flow_control_pin(pin))
@@ -144,11 +252,17 @@ async def to_code(config):
     if (min_retries := conf_client.get(NASA_MIN_RETRIES)) is not None:
         cg.add(client_var.set_min_retries(min_retries))
     if (send_timeout := conf_client.get(NASA_SEND_TIMEOUT)) is not None:
-        cg.add(client_var.set_send_timeout(send_timeout))    
+        cg.add(client_var.set_send_timeout(send_timeout))
+
+    # Store the model for other platforms to find
+    controller_id = str(config[NASA_CONTROLLER_ID])
+    MODEL_REGISTRY[controller_id] = config.get(NASA_MODEL, "STANDARD")
+    
     controller = cg.new_Pvariable(config[NASA_CONTROLLER_ID], client_var)
     cg.add(controller.set_debug_log_messages(config[NASA_DEBUG_LOG_MESSAGES]))
     cg.add(controller.set_debug_log_messages_raw(config[NASA_DEBUG_LOG_MESSAGES_RAW]))
     cg.add(controller.set_debug_log_undefined_messages(config[NASA_DEBUG_LOG_UNDEFINED_MESSAGES]))
+    cg.add(controller.set_addressed_reads(config[NASA_ADDRESSED_READS]))
     for device in config[NASA_DEVICES]:
         var_device = cg.new_Pvariable(
             device[CONF_ID], 

@@ -86,31 +86,43 @@ numbers = {
     0x4201: {
         NASA_LABEL: "VAR_IN_TEMP_TARGET_F",
         NASA_MODE: CONTROLLER_MODE_CONTROL,
-        CONF_DATA: cmd_numeric_data(16, 30),
+        CONF_DATA: cmd_numeric_data(16, 30, 0.5),
         CONF_DEFAULTS: temperature_defaults()
     },
     0x42D6: {
         NASA_LABEL: "VAR_IN_TEMP_TARGET_ZONE2_F",
         NASA_MODE: CONTROLLER_MODE_CONTROL,
-        CONF_DATA: cmd_numeric_data(16, 30),
+        CONF_DATA: cmd_numeric_data(16, 30, 0.5),
         CONF_DEFAULTS: temperature_defaults()
     },        
     0x4235: {
         NASA_LABEL: "VAR_IN_TEMP_WATER_HEATER_TARGET_F",
         NASA_MODE: CONTROLLER_MODE_CONTROL,
-        CONF_DATA: cmd_numeric_data(30, 65),
-        CONF_DEFAULTS: temperature_defaults()
+        CONF_DATA: cmd_numeric_data(30, 70, 0.5),
+        CONF_DEFAULTS: temperature_defaults(),
+        CONF_OVERRIDES: {
+            "EHS_MONO": {
+                CONF_MIN_VALUE: 30, 
+                CONF_MAX_VALUE: 65},
+        }        
     },
     0x4247: {
         NASA_LABEL: "VAR_IN_TEMP_WATER_OUTLET_TARGET_F",
         NASA_MODE: CONTROLLER_MODE_CONTROL,
-        CONF_DATA: cmd_numeric_data(15, 55),
+        CONF_DATA: cmd_numeric_data(5, 65, 0.5),
         CONF_DEFAULTS: temperature_defaults()
     },
+    0x42D7: {
+        NASA_LABEL: "VAR_IN_TEMP_WATER_OUTLET_TARGET_ZONE2_F",
+        NASA_MODE: CONTROLLER_MODE_CONTROL,
+        CONF_DATA: cmd_numeric_data(5, 65, 0.5),
+        CONF_DEFAULTS: temperature_defaults()
+    },    
     0x4248: {
         NASA_LABEL: "VAR_IN_TEMP_WATER_LAW_TARGET_F",
         NASA_MODE: CONTROLLER_MODE_CONTROL,
-        CONF_DATA: cmd_numeric_data(-5, 5),
+        CONF_DATA: cmd_numeric_data(-5, +5, 0.5),
+        CONF_ENTITY_CATEGORY: ENTITY_CATEGORY_CONFIG,
         CONF_DEFAULTS: temperature_defaults()
     },
     0x424A: {
@@ -333,7 +345,13 @@ numbers = {
         NASA_LABEL: "VAR_IN_FSV_3046",
         NASA_MODE: CONTROLLER_MODE_FSV,
         CONF_DATA: fsv_numeric_data(3046, 1, 24),
-        CONF_DEFAULTS: number_defaults(DEVICE_CLASS_DURATION, UNIT_HOUR, ICON_TIMELAPSE)
+        CONF_DEFAULTS: number_defaults(
+            DEVICE_CLASS_DURATION, 
+            UNIT_HOUR, 
+            ICON_TIMELAPSE,
+            "return ((int16_t)x) / 60;",
+            "return (uint16_t)(x * 60);"          
+        )
     },
     0x42ED: {
         NASA_LABEL: "VAR_IN_FSV_3081",
@@ -352,6 +370,20 @@ numbers = {
         NASA_MODE: CONTROLLER_MODE_FSV,
         CONF_DATA: fsv_numeric_data(3083, 1, 6),
         CONF_DEFAULTS: number_defaults(DEVICE_CLASS_POWER, UNIT_KILOWATT, ICON_POWER)
+    },
+    0x42F1: {
+        NASA_LABEL: "VAR_OUT_COMP_FREQ_RATE_CONTROL",
+        NASA_MODE: CONTROLLER_MODE_CONTROL,
+        CONF_DATA: cmd_numeric_data(50, 150, 10),
+        CONF_DEFAULTS: number_defaults(
+            DEVICE_CLASS_EMPTY,
+            "%",
+            ICON_EMPTY,
+            # Strip off high byte 0x0100
+            "return (int16_t)((int)x & 0xFF);",
+            # Attach Byte 1 = 1 (0x0100)
+            "return (uint16_t)(0x0100 | ((int)x & 0xFF));"
+        )
     },
     0x426D: {
         NASA_LABEL: "VAR_IN_FSV_4012",
@@ -496,6 +528,24 @@ numbers = {
         NASA_MODE: CONTROLLER_MODE_FSV,
         CONF_DATA: fsv_numeric_data(5023, 0, 40),
         CONF_DEFAULTS: temperature_defaults()
+    },
+    0x427D: {
+        NASA_LABEL: "VAR_IN_FSV_5031",
+        NASA_MODE: CONTROLLER_MODE_FSV,
+        CONF_DATA: fsv_numeric_data(5031, 10, 90),
+        CONF_DEFAULTS: number_defaults(DEVICE_CLASS_DURATION, UNIT_MINUTE, ICON_TIMELAPSE)
+    },
+    0x427E: {
+        NASA_LABEL: "VAR_IN_FSV_5032",
+        NASA_MODE: CONTROLLER_MODE_FSV,
+        CONF_DATA: fsv_numeric_data(5032, 3, 60),
+        CONF_DEFAULTS: number_defaults(DEVICE_CLASS_DURATION, UNIT_MINUTE, ICON_TIMELAPSE)
+    },
+    0x40B4: {
+        NASA_LABEL: "ENUM_IN_FSV_5061",
+        NASA_MODE: CONTROLLER_MODE_FSV,
+        CONF_DATA: fsv_numeric_data(5061, 1, 7),
+        CONF_DEFAULTS: number_defaults()
     },
     0x42DB: {
         NASA_LABEL: "VAR_IN_FSV_5082",
