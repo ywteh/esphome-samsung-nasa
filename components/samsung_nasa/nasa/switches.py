@@ -40,6 +40,14 @@ switches = {
         CONF_DATA: empty_data(),
         CONF_DEFAULTS: bool_defaults()
     },
+    0x406E: {
+        # Untested: separate quiet-mode flag seen on EHS units; 0x4046 is the
+        # documented silence control.
+        NASA_LABEL: "ENUM_IN_QUIET_MODE",
+        NASA_MODE: CONTROLLER_MODE_CONTROL,
+        CONF_DATA: empty_data(),
+        CONF_DEFAULTS: bool_defaults()
+    },
     0x4065: {
         NASA_LABEL: "ENUM_IN_WATER_HEATER_POWER",
         NASA_MODE: CONTROLLER_MODE_CONTROL,
